@@ -23,19 +23,41 @@ export function AuthGate({ children }: AuthGateProps) {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (u) => {
+    const currentAuth = auth;
+    if (!currentAuth) {
+      setLoading(false);
+      return;
+    }
+
+    const unsub = onAuthStateChanged(currentAuth, (u) => {
       setUser(u);
       setLoading(false);
     });
     return () => unsub();
   }, []);
 
+  if (!auth) {
+    return (
+      <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <div className="max-w-md bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-2 text-sm">
+          <h1 className="font-bold text-rose-400">Firebase Yapılandırması Eksik</h1>
+          <p className="text-slate-300">
+            <code>NEXT_PUBLIC_FIREBASE_API_KEY</code> veya <code>NEXT_PUBLIC_FIREBASE_PROJECT_ID</code> okunamadı.
+            Vercel Environment Variables değerlerini kontrol edip Redeploy al.
+          </p>
+        </div>
+      </main>
+    );
+  }
+
+  const firebaseAuth = auth;
+
   async function handleEmailLogin(e: React.FormEvent) {
     e.preventDefault();
     setError("");
     setSubmitting(true);
     try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
+      await signInWithEmailAndPassword(firebaseAuth, email.trim(), password);
     } catch {
       setError("Giriş başarısız. E-posta/şifreyi veya Firebase Auth ayarlarını kontrol et.");
     } finally {
@@ -47,7 +69,7 @@ export function AuthGate({ children }: AuthGateProps) {
     setError("");
     setSubmitting(true);
     try {
-      await signInWithPopup(auth, new GoogleAuthProvider());
+      await signInWithPopup(firebaseAuth, new GoogleAuthProvider());
     } catch {
       setError("Google girişi tamamlanamadı. Firebase Authorized Domains listesini kontrol et.");
     } finally {
