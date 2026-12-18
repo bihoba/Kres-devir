@@ -4,22 +4,64 @@ import { useEffect, useMemo, useState } from "react";
 import { signOut, User } from "firebase/auth";
 import { doc, getDoc, setDoc } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
-import { KitchenMode, RULES, RuleStatus } from "@/lib/rules";
+import {
+  CHECKLIST,
+  CheckStatus,
+  STATUS_LABELS,
+  TRACKS,
+  Track,
+  migrateStatus,
+} from "@/lib/checklist";
 
-type Entry = { status: RuleStatus; deduction: number; note: string };
-type PhaseFilter = "all" | "faz1" | "faz2";
+type Entry = { status: CheckStatus; deduction: number; note: string };
+type TrackFilter = "all" | Track;
+
+const STATUS_ORDER: CheckStatus[] = ["beklemede", "islemde", "tamam", "kismi", "kirmizi_bayrak"];
+
+function emptyEntry(): Entry {
+  return { status: "beklemede", deduction: 0, note: "" };
+}
+
+function normalizeItems(raw: unknown): Record<string, Entry> {
+  const out: Record<string, Entry> = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [id, val] of Object.entries(raw as Record<string, unknown>)) {
+    const e = (val ?? {}) as Record<string, unknown>;
+    out[id] = {
+      status: migrateStatus(typeof e.status === "string" ? e.status : undefined),
+      deduction: Number(e.deduction || 0),
+      note: typeof e.note === "string" ? e.note : "",
+    };
+  }
+  return out;
+}
+
+function statusBorder(status: CheckStatus): string {
+  switch (status) {
+    case "tamam":
+      return "border-emerald-500";
+    case "kirmizi_bayrak":
+      return "border-rose-500";
+    case "kismi":
+      return "border-sky-500";
+    default:
+      return "border-amber-500";
+  }
+}
 
 interface DealAnalyzerProps {
   user: User;
 }
 
 export function DealAnalyzer({ user }: DealAnalyzerProps) {
+  // AuthGate yalnızca geçerli bir kullanıcıyla render eder; bu noktada Firebase kurulu.
+  const firestore = db!;
+  const firebaseAuth = auth!;
   const [askingPrice, setAskingPrice] = useState(6500000);
   const [offsetPrice, setOffsetPrice] = useState(1000000);
   const [escrowPct, setEscrowPct] = useState(20);
-  const [kitchenMode, setKitchenMode] = useState<KitchenMode>("icerde");
   const [poolActive, setPoolActive] = useState(true);
-  const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>("all");
+  const [trackFilter, setTrackFilter] = useState<TrackFilter>("all");
   const [items, setItems] = useState<Record<string, Entry>>({});
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -29,15 +71,14 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
     let active = true;
     (async () => {
       try {
-        const snap = await getDoc(doc(db, "users", user.uid, "deals", "cigli-6784"));
+        const snap = await getDoc(doc(firestore, "users", user.uid, "deals", "cigli-6784"));
         if (active && snap.exists()) {
           const d = snap.data();
           setAskingPrice(d.askingPrice ?? 6500000);
           setOffsetPrice(d.offsetPrice ?? 1000000);
           setEscrowPct(d.escrowPct ?? 20);
-          setKitchenMode(d.kitchenMode ?? "icerde");
           setPoolActive(d.poolActive ?? true);
-          setItems(d.items ?? {});
+          setItems(normalizeItems(d.items));
         }
       } finally {
         if (active) setLoaded(true);
@@ -46,46 +87,105 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
     return () => {
       active = false;
     };
-  }, [user.uid]);
+  }, [user.uid, firestore]);
 
-  const activeRules = useMemo(
-    () => RULES.filter((r) => !r.requiresPoolActive || poolActive),
+  const activeItems = useMemo(
+    () => CHECKLIST.filter((r) => !r.requiresPoolActive || poolActive),
     [poolActive]
   );
 
-  const visibleRules = useMemo(
-    () => activeRules.filter((r) => phaseFilter === "all" || r.phase === phaseFilter),
-    [activeRules, phaseFilter]
-  );
+  const itemsByTrack = useMemo(() => {
+    const map: Record<Track, typeof activeItems> = {
+      "a-hisse": [],
+      "b-ashb": [],
+      "c-kira": [],
+      "d-havuz": [],
+      "e-sira": [],
+      "f-risk": [],
+      "g-sozlesme": [],
+    };
+    for (const r of activeItems) map[r.track].push(r);
+    return map;
+  }, [activeItems]);
 
   const summary = useMemo(() => {
     let blockers = 0;
-    let gecCount = 0;
-    let bekleCount = 0;
+    let done = 0;
+    let inProgress = 0;
+    let pending = 0;
     let totalDed = 0;
 
-    for (const r of activeRules) {
-      const e = items[r.id] ?? { status: "beklemede" as RuleStatus, deduction: 0, note: "" };
+    for (const r of activeItems) {
+      const e = items[r.id] ?? emptyEntry();
       if (r.blocker && e.status === "kirmizi_bayrak") blockers++;
-      if (e.status === "gec") gecCount++;
-      if (e.status === "beklemede") bekleCount++;
-      if (e.status !== "uygun") totalDed += Number(e.deduction || 0);
+      if (e.status === "tamam") done++;
+      else {
+        if (e.status === "islemde") inProgress++;
+        else if (e.status === "beklemede") pending++;
+        totalDed += Number(e.deduction || 0);
+      }
     }
 
     const netPrice = Math.max(0, askingPrice - offsetPrice - totalDed);
     const escrowAmount = Math.round(netPrice * (escrowPct / 100));
     const decision =
-      blockers > 0 ? "DUR (KIRMIZI BAYRAK)" : gecCount > 0 || bekleCount > 0 ? "KOŞULLU GEÇ" : "GEÇ (ONAY)";
+      blockers > 0
+        ? "DUR (KIRMIZI BAYRAK)"
+        : done === activeItems.length
+          ? "GEÇ (ONAY)"
+          : "KOŞULLU GEÇ";
 
-    return { blockers, gecCount, bekleCount, totalDed, netPrice, escrowAmount, decision };
-  }, [activeRules, items, askingPrice, offsetPrice, escrowPct]);
+    return {
+      blockers,
+      done,
+      inProgress,
+      pending,
+      total: activeItems.length,
+      totalDed,
+      netPrice,
+      escrowAmount,
+      decision,
+    };
+  }, [activeItems, items, askingPrice, offsetPrice, escrowPct]);
+
+  const trackProgress = useMemo(() => {
+    const map: Record<Track, { done: number; total: number }> = {
+      "a-hisse": { done: 0, total: 0 },
+      "b-ashb": { done: 0, total: 0 },
+      "c-kira": { done: 0, total: 0 },
+      "d-havuz": { done: 0, total: 0 },
+      "e-sira": { done: 0, total: 0 },
+      "f-risk": { done: 0, total: 0 },
+      "g-sozlesme": { done: 0, total: 0 },
+    };
+    for (const r of activeItems) {
+      const e = items[r.id] ?? emptyEntry();
+      const p = map[r.track];
+      p.total++;
+      if (e.status === "tamam") p.done++;
+    }
+    return map;
+  }, [activeItems, items]);
+
+  const visibleTracks = useMemo(
+    () => TRACKS.filter((t) => trackFilter === "all" || t.id === trackFilter),
+    [trackFilter]
+  );
+
+  function updateItem(id: string, patch: Partial<Entry>) {
+    setItems((prev) => ({ ...prev, [id]: { ...(prev[id] ?? emptyEntry()), ...patch } }));
+  }
 
   function handlePoolToggle(nextPool: boolean) {
     setPoolActive(nextPool);
-    if (!nextPool && items["F2-HAVUZ"]) {
-      const next = { ...items };
-      delete next["F2-HAVUZ"];
-      setItems(next);
+    if (!nextPool) {
+      setItems((prev) => {
+        const next = { ...prev };
+        for (const r of CHECKLIST) {
+          if (r.requiresPoolActive) delete next[r.id];
+        }
+        return next;
+      });
     }
   }
 
@@ -93,14 +193,13 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
     setSaving(true);
     try {
       await setDoc(
-        doc(db, "users", user.uid, "deals", "cigli-6784"),
+        doc(firestore, "users", user.uid, "deals", "cigli-6784"),
         {
           address: "Çiğli Aydınlıkevler 6784. Sk. No:43",
           capacity: 80,
           askingPrice,
           offsetPrice,
           escrowPct,
-          kitchenMode,
           poolActive,
           items,
           updatedAt: new Date().toISOString(),
@@ -133,7 +232,6 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
       askingPrice,
       offsetPrice,
       escrowPct,
-      kitchenMode,
       poolActive,
       summary,
       items,
@@ -142,19 +240,17 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
   }
 
   function exportMarkdownRecourse() {
-    const blocks = activeRules
-      .filter((r) => (items[r.id]?.status ?? "beklemede") !== "uygun")
+    const blocks = activeItems
+      .filter((r) => (items[r.id]?.status ?? "beklemede") !== "tamam")
       .map((r) => {
-        const entry = items[r.id] ?? { status: "beklemede" as RuleStatus, deduction: 0, note: "" };
-        const reasonText = typeof r.reason === "function" ? r.reason({ kitchenMode, poolActive }) : r.reason;
+        const entry = items[r.id] ?? emptyEntry();
         return [
           `### ${r.id} - ${r.title}`,
-          `- Durum: \`${entry.status}\` | Mahsup: ${Number(entry.deduction || 0).toLocaleString("tr-TR")} TL`,
+          `- Durum: \`${STATUS_LABELS[entry.status]}\` | Mahsup: ${Number(entry.deduction || 0).toLocaleString("tr-TR")} TL`,
           `- Dayanak: ${r.law}`,
-          `- Sebep: ${reasonText}`,
-          `- Risk: ${r.risk}`,
-          `- Aksiyon: ${r.action}`,
-          `- Rücu: ${r.recourse}`,
+          `- Açıklama: ${r.explanation}`,
+          r.risk ? `- Risk: ${r.risk}` : "",
+          r.action ? `- Aksiyon: ${r.action}` : "",
           entry.note ? `- Not: ${entry.note}` : "",
         ]
           .filter(Boolean)
@@ -178,16 +274,17 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
   }
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 p-6 max-w-5xl mx-auto space-y-4">
+    <main className="min-h-screen bg-slate-950 text-slate-100 p-6 max-w-6xl mx-auto space-y-4">
       <div className="flex justify-between items-start flex-wrap gap-3">
         <div>
-          <h1 className="text-xl font-bold">Çiğli 6784. Sk. No:43 — Devir Karar Paneli</h1>
+          <h1 className="text-xl font-bold">Çiğli 6784. Sk. No:43 — Devir Takip Paneli</h1>
           <p className="text-xs text-slate-400">
-            Kullanıcı: {user.email ?? user.uid} · Karar: <b>{summary.decision}</b> · Bloker: {summary.blockers} · Geç:{" "}
-            {summary.gecCount} · Beklemede: {summary.bekleCount}
+            Kullanıcı: {user.email ?? user.uid} · Karar: <b>{summary.decision}</b> · Bloker:{" "}
+            {summary.blockers} · İşlemde: {summary.inProgress} · Beklemede: {summary.pending}
           </p>
           <p className="text-xs text-slate-300 mt-0.5">
-            Mahsup: <b>{summary.totalDed.toLocaleString("tr-TR")} TL</b> · Net:{" "}
+            İlerleme: <b>{summary.done}/{summary.total}</b> tamamlandı · Mahsup:{" "}
+            <b>{summary.totalDed.toLocaleString("tr-TR")} TL</b> · Net:{" "}
             <b>{summary.netPrice.toLocaleString("tr-TR")} TL</b> · Emanet (%{escrowPct}):{" "}
             <b>{summary.escrowAmount.toLocaleString("tr-TR")} TL</b>
           </p>
@@ -210,13 +307,13 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
           >
             MD Rücu
           </button>
-          <button className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-600 text-sm" onClick={() => signOut(auth)}>
+          <button className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-600 text-sm" onClick={() => signOut(firebaseAuth)}>
             Çıkış
           </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-5 gap-3 bg-slate-900 p-4 rounded-xl border border-slate-800">
+      <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-slate-900 p-4 rounded-xl border border-slate-800">
         <label className="text-xs space-y-1">
           <span>Talep (TL)</span>
           <input
@@ -244,17 +341,6 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
             onChange={(e) => setEscrowPct(+e.target.value)}
           />
         </label>
-        <label className="text-xs space-y-1">
-          <span>Mutfak Modeli</span>
-          <select
-            className="w-full p-2 rounded bg-slate-800 border border-slate-700"
-            value={kitchenMode}
-            onChange={(e) => setKitchenMode(e.target.value as KitchenMode)}
-          >
-            <option value="icerde">Kurum İçi Üretim</option>
-            <option value="catering">Catering / Dış Hizmet</option>
-          </select>
-        </label>
         <label className="flex items-center gap-2 text-sm pt-5">
           <input type="checkbox" checked={poolActive} onChange={(e) => handlePoolToggle(e.target.checked)} />
           Havuz Aktif
@@ -263,17 +349,13 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
 
       <div className="flex gap-2 flex-wrap">
         {(
-          [
-            ["all", "Tümü"],
-            ["faz1", "Faz 1: Ön Check"],
-            ["faz2", "Faz 2: Kurum Kontrolleri"],
-          ] as [PhaseFilter, string][]
+          [["all", "Tümü"], ...TRACKS.map((t) => [t.id, t.title] as [TrackFilter, string])] as [TrackFilter, string][]
         ).map(([key, label]) => (
           <button
             key={key}
-            onClick={() => setPhaseFilter(key)}
+            onClick={() => setTrackFilter(key)}
             className={`px-3 py-1.5 rounded-lg text-sm font-semibold border ${
-              phaseFilter === key ? "bg-sky-600 border-sky-500" : "bg-slate-900 border-slate-800"
+              trackFilter === key ? "bg-sky-600 border-sky-500" : "bg-slate-900 border-slate-800"
             }`}
           >
             {label}
@@ -284,77 +366,86 @@ export function DealAnalyzer({ user }: DealAnalyzerProps) {
       {!loaded ? (
         <div className="text-sm text-slate-400">Firestore kaydı yükleniyor...</div>
       ) : (
-        <div className="space-y-3">
-          {visibleRules.map((r) => {
-            const entry = items[r.id] ?? { status: "beklemede" as RuleStatus, deduction: 0, note: "" };
-            const reasonText = typeof r.reason === "function" ? r.reason({ kitchenMode, poolActive }) : r.reason;
-
+        <div className="space-y-6">
+          {visibleTracks.map((track) => {
+            const rows = itemsByTrack[track.id];
+            if (rows.length === 0) return null;
+            const prog = trackProgress[track.id];
             return (
-              <div key={r.id} className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-2">
-                <div className="flex justify-between items-center flex-wrap gap-2">
-                  <div className="font-semibold">
-                    {r.id} · {r.title}{" "}
-                    {r.blocker && <span className="text-xs text-rose-400">[BLOKER]</span>}
+              <section key={track.id} className="space-y-3">
+                <div className="flex items-baseline justify-between flex-wrap gap-2 border-b border-slate-800 pb-2">
+                  <div>
+                    <h2 className="text-base font-bold">{track.title}</h2>
+                    <p className="text-xs text-slate-400">{track.subtitle}</p>
                   </div>
-                  <span className="text-xs text-slate-400">
-                    {r.phase === "faz1" ? "Faz 1: Ön Check" : "Faz 2: Kurum"} · {r.category}
+                  <span className="text-xs font-semibold text-slate-300">
+                    {prog.done}/{prog.total} tamamlandı
                   </span>
                 </div>
 
-                <div className="flex flex-wrap gap-2">
-                  <select
-                    className="p-1.5 rounded bg-slate-800 border border-slate-700 text-sm"
-                    value={entry.status}
-                    onChange={(e) =>
-                      setItems({ ...items, [r.id]: { ...entry, status: e.target.value as RuleStatus } })
-                    }
-                  >
-                    <option value="beklemede">Beklemede</option>
-                    <option value="uygun">Uygun</option>
-                    <option value="gec">Geç (Eksik/Düzeltilecek)</option>
-                    <option value="kismi">Kısmi (Şartlı)</option>
-                    <option value="kirmizi_bayrak">Kırmızı Bayrak</option>
-                  </select>
-                  <input
-                    type="number"
-                    className="p-1.5 rounded bg-slate-800 border border-slate-700 text-sm w-36"
-                    value={entry.deduction}
-                    placeholder="Mahsup (TL)"
-                    onChange={(e) => setItems({ ...items, [r.id]: { ...entry, deduction: +e.target.value } })}
-                  />
-                  <input
-                    className="p-1.5 rounded bg-slate-800 border border-slate-700 text-sm flex-1 min-w-48"
-                    placeholder="Saha/kurum notu..."
-                    value={entry.note}
-                    onChange={(e) => setItems({ ...items, [r.id]: { ...entry, note: e.target.value } })}
-                  />
-                </div>
+                {rows.map((r) => {
+                  const entry = items[r.id] ?? emptyEntry();
+                  return (
+                    <div key={r.id} className="bg-slate-900 p-4 rounded-xl border border-slate-800 space-y-2">
+                      <div className="flex justify-between items-center flex-wrap gap-2">
+                        <div className="font-semibold">
+                          {r.id} · {r.title}{" "}
+                          {r.blocker && <span className="text-xs text-rose-400">[BLOKER]</span>}
+                        </div>
+                        <span className="text-xs text-slate-400">{r.category}</span>
+                      </div>
 
-                {entry.status !== "uygun" ? (
-                  <div
-                    className={`text-xs bg-slate-950 p-3 rounded border-l-4 space-y-1 ${
-                      entry.status === "kirmizi_bayrak" ? "border-rose-500" : "border-amber-500"
-                    }`}
-                  >
-                    <div>
-                      <b>Dayanak:</b> {r.law}
+                      <div className="flex flex-wrap gap-2">
+                        <select
+                          className="p-1.5 rounded bg-slate-800 border border-slate-700 text-sm"
+                          value={entry.status}
+                          onChange={(e) => updateItem(r.id, { status: e.target.value as CheckStatus })}
+                        >
+                          {STATUS_ORDER.map((s) => (
+                            <option key={s} value={s}>
+                              {STATUS_LABELS[s]}
+                            </option>
+                          ))}
+                        </select>
+                        {r.hasDeduction && (
+                          <input
+                            type="number"
+                            className="p-1.5 rounded bg-slate-800 border border-slate-700 text-sm w-36"
+                            value={entry.deduction}
+                            placeholder="Mahsup (TL)"
+                            onChange={(e) => updateItem(r.id, { deduction: +e.target.value })}
+                          />
+                        )}
+                        <input
+                          className="p-1.5 rounded bg-slate-800 border border-slate-700 text-sm flex-1 min-w-48"
+                          placeholder="Saha/kurum notu..."
+                          value={entry.note}
+                          onChange={(e) => updateItem(r.id, { note: e.target.value })}
+                        />
+                      </div>
+
+                      <div className={`text-xs bg-slate-950 p-3 rounded border-l-4 space-y-1 ${statusBorder(entry.status)}`}>
+                        <div>
+                          <b>Açıklama:</b> {r.explanation}
+                        </div>
+                        <div>
+                          <b>Dayanak:</b> {r.law}
+                        </div>
+                        {r.risk && (
+                          <div>
+                            <b>Risk:</b> {r.risk}
+                          </div>
+                        )}
+                        {r.action && (
+                          <div>
+                            <b>Aksiyon:</b> {r.action}
+                          </div>
+                        )}
+                      </div>
                     </div>
-                    <div>
-                      <b>Sebep:</b> {reasonText}
-                    </div>
-                    <div>
-                      <b>Risk:</b> {r.risk}
-                    </div>
-                    <div>
-                      <b>Aksiyon:</b> {r.action}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="text-xs bg-slate-950 p-2 rounded border-l-4 border-emerald-500 text-emerald-300">
-                    <b>Uygun:</b> Bu kalemde aktif engel görünmüyor.
-                  </div>
-                )}
-              </div>
+                  );
+                })}
+              </section>
             );
           })}
         </div>
