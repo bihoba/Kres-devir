@@ -23,13 +23,9 @@ export function AuthGate({ children }: AuthGateProps) {
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
-    const currentAuth = auth;
-    if (!currentAuth) {
-      setLoading(false);
-      return;
-    }
+    if (!auth) return;
 
-    const unsub = onAuthStateChanged(currentAuth, (u) => {
+    const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
       setLoading(false);
     });
